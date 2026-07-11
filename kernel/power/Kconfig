@@ -125,6 +125,9 @@ config ENCRYPTED_HIBERNATION
 	  Enable support for kernel-based encryption of hibernation snapshots
 	  created by uswsusp tools. A trusted early userspace component must
 	  provide the snapshot encryption seed before enabling encryption.
+	  This option relaxes kernel lockdown for userspace hibernation:
+	  the snapshot device can be opened, and the resume device it uses
+	  can be written, although image data must still be encrypted.
 
 	  Say N if userspace handles the image encryption.
 

@@ -33,7 +33,7 @@ static struct snapshot_data snapshot_state;
 
 int is_hibernate_resume_dev(dev_t dev)
 {
-	return hibernation_available() && snapshot_state.dev == dev;
+	return snapshot_state.dev == dev && hibernation_snapshot_dev_available();
 }
 
 static int snapshot_open(struct inode *inode, struct file *filp)
@@ -42,7 +42,7 @@ static int snapshot_open(struct inode *inode, struct file *filp)
 	unsigned int sleep_flags;
 	int error;
 
-	if (!hibernation_available())
+	if (!hibernation_snapshot_dev_available())
 		return -EPERM;
 
 	sleep_flags = lock_system_sleep();
