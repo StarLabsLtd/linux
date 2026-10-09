@@ -264,6 +264,11 @@ ssize_t tpm_transmit(struct tpm_chip *chip, u8 *buf, size_t bufsiz)
 					"self test is still running\n");
 			break;
 		}
+		/* Only the header and handles are restored before a resend. */
+		if (ret != TPM_HEADER_SIZE) {
+			ret = -EFAULT;
+			break;
+		}
 		tpm_msleep(delay_msec);
 		delay_msec *= 2;
 		memcpy(buf, save, save_size);
