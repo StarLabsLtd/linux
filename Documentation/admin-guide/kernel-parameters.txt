@@ -6783,6 +6783,12 @@ Kernel parameters
 
 	S		[KNL] Run init in single mode
 
+	s2idle=		[SUSPEND]
+			Format: off
+			Disable suspend-to-idle for this boot. Platform suspend
+			and hibernation remain available when supported. This
+			cannot be reversed after boot.
+
 	s390_iommu=	[HW,S390]
 			Set s390 IOTLB flushing mode
 		strict
