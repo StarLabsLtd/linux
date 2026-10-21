@@ -30,11 +30,13 @@ static void gsc_work(struct work_struct *work)
 
 	if (actions & GSC_ACTION_FW_LOAD) {
 		ret = intel_gsc_uc_fw_upload(gsc);
-		if (!ret)
+		if (!ret) {
 			/* setup proxy on a new load */
 			actions |= GSC_ACTION_SW_PROXY;
-		else if (ret != -EEXIST)
+			WRITE_ONCE(gsc->proxy.failed, false);
+		} else if (ret != -EEXIST) {
 			goto out_put;
+		}
 
 		/*
 		 * The HuC auth can be done both before or after the proxy init;
@@ -64,12 +66,11 @@ static void gsc_work(struct work_struct *work)
 		ret = intel_gsc_proxy_request_handler(gsc);
 		if (ret) {
 			if (actions & GSC_ACTION_FW_LOAD) {
-				/*
-				 * A proxy failure right after firmware load means the proxy-init
-				 * step has failed so mark GSC as not usable after this
-				 */
+				/* Keep the loaded firmware eligible for reload after power loss. */
 				gt_err(gt, "GSC proxy handler failed to init\n");
-				intel_uc_fw_change_status(&gsc->fw, INTEL_UC_FIRMWARE_LOAD_FAIL);
+				intel_uc_fw_change_status(&gsc->fw,
+							  INTEL_UC_FIRMWARE_TRANSFERRED);
+				WRITE_ONCE(gsc->proxy.failed, true);
 			}
 			goto out_put;
 		}
@@ -86,7 +87,9 @@ static void gsc_work(struct work_struct *work)
 				intel_uc_fw_change_status(&gsc->fw, INTEL_UC_FIRMWARE_RUNNING);
 			} else {
 				gt_err(gt, "GSC status reports proxy init not complete\n");
-				intel_uc_fw_change_status(&gsc->fw, INTEL_UC_FIRMWARE_LOAD_FAIL);
+				intel_uc_fw_change_status(&gsc->fw,
+							  INTEL_UC_FIRMWARE_TRANSFERRED);
+				WRITE_ONCE(gsc->proxy.failed, true);
 			}
 		}
 	}

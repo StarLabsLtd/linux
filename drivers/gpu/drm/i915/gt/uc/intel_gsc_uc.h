@@ -54,6 +54,7 @@ struct intel_gsc_uc {
 		void *to_gsc;
 		void *to_csme;
 		struct mutex mutex; /* protects the tee channel binding */
+		bool failed; /* proxy init failed after the last firmware load */
 	} proxy;
 };
 

@@ -376,7 +376,8 @@ static bool pxp_required_fw_failed(struct intel_pxp *pxp)
 	if (__intel_uc_fw_status(&pxp->ctrl_gt->uc.huc.fw) == INTEL_UC_FIRMWARE_LOAD_FAIL)
 		return true;
 	if (HAS_ENGINE(pxp->ctrl_gt, GSC0) &&
-	    __intel_uc_fw_status(&pxp->ctrl_gt->uc.gsc.fw) == INTEL_UC_FIRMWARE_LOAD_FAIL)
+	    (__intel_uc_fw_status(&pxp->ctrl_gt->uc.gsc.fw) == INTEL_UC_FIRMWARE_LOAD_FAIL ||
+	     READ_ONCE(pxp->ctrl_gt->uc.gsc.proxy.failed)))
 		return true;
 
 	return false;
