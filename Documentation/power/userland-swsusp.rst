@@ -59,7 +59,9 @@ SNAPSHOT_ATOMIC_RESTORE
 	image is not available to the kernel
 
 SNAPSHOT_FREE
-	free memory allocated for the snapshot image
+	free memory allocated for the snapshot image. When retirement is not pending,
+	this resets a failed encrypted session. Fresh encryption setup is
+	required before another encrypted SNAPSHOT_CREATE_IMAGE.
 
 SNAPSHOT_PREF_IMAGE_SIZE
 	set the preferred maximum size of the image
@@ -124,6 +126,10 @@ SNAPSHOT_S2RAM
 	its state on the basis of the saved suspend image otherwise)
 	The sleep mode is selected by /sys/power/mem_sleep, as with built-in
 	hybrid hibernation.
+	An encrypted session that reaches suspend and returns, including an
+	error return, loses its keys and staged output. Reads, writes and new
+	capture or key setup fail until SNAPSHOT_FREE or close/reopen. An
+	outstanding generation-retirement obligation survives key destruction.
 
 SNAPSHOT_ENABLE_ENCRYPTION
 	Enables encryption of the hibernate image within the kernel. Trusted
@@ -162,6 +168,8 @@ SNAPSHOT_FINALIZE_ENCRYPTED_IMAGE
 	before SNAPSHOT_FREEZE so a userspace counter helper can still run.
 	Returns zero only when the complete image is loaded, or ENODATA for an
 	incomplete image; authentication and loading errors are propagated.
+	Authentication or loading failure latches the session unusable until
+	SNAPSHOT_FREE or close/reopen; retries cannot finish a rejected prefix.
 	Success prohibits further writes and key changes until SNAPSHOT_FREE.
 	Repeated calls after success are harmless. Userspace may then advance
 	its freshness counter before calling SNAPSHOT_ATOMIC_RESTORE, which
@@ -175,6 +183,9 @@ SNAPSHOT_SET_USER_KEY
 	size. During resume, userspace passes the saved
 	meta_size back so the kernel can switch keys at the metadata boundary
 	before the snapshot header has been decrypted.
+	Validation and user-copy failures preserve the previous configuration.
+	Failure after metadata drain or crypto switching invalidates the session
+	until SNAPSHOT_FREE or close/reopen.
 
 	The reserved field accepts USWSUSP_USER_KEY_REQUIRE_RETIREMENT; all other
 	bits must be zero. This flag is only valid for an encrypted device opened
@@ -186,12 +197,13 @@ SNAPSHOT_SET_USER_KEY
 	fail until retirement is acknowledged. New SNAPSHOT_CREATE_IMAGE calls
 	also fail while output is pending or retired.
 	SNAPSHOT_S2RAM retains the kernel-thread freeze and restricted GFP mask.
-	Closing the device without acknowledgment restarts the system before
-	teardown; this does not retire the freshness generation. User space must
-	keep the backing filesystems quiescent and enforce freshness on cold
-	restore, consuming the generation before SNAPSHOT_ATOMIC_RESTORE.
-	A successful cold restore already retires local output on return from
-	SNAPSHOT_CREATE_IMAGE and does not require another counter increment.
+	Closing the device without acknowledgment restarts the system. Destroying
+	the encryption context does not retire the freshness generation. User
+	space must keep the backing filesystems quiescent and enforce freshness
+	on cold restore, consuming the generation before SNAPSHOT_ATOMIC_RESTORE.
+	A successful cold restore destroys the saved encryption context on return
+	from SNAPSHOT_CREATE_IMAGE and requires an explicit reset before reuse.
+	Its generation was consumed before restore; no extra increment is needed.
 
 The device's read() operation can be used to transfer the snapshot image from
 the kernel.  It has the following limitations:
