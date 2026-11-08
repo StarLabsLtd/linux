@@ -488,3 +488,8 @@ Description:
 		The kernel does not authenticate the first writer. Trusted early
 		userspace must provision this file before untrusted privileged
 		code can run.
+
+		The first write must come from a dedicated process session; a
+		write from the bootstrap session fails with EPERM. Loading an
+		encrypted image key and encrypted restore are limited to the
+		session of the first writer.
