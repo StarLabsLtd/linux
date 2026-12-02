@@ -32,6 +32,17 @@ config INITRAMFS_FORCE
 	  and is useful if you cannot or don't want to change the image
 	  your bootloader passes to the kernel.
 
+config VALE_INITRD_BOUNDARY
+	bool "Separate the signed Vale UKI initramfs from boot metadata"
+	depends on X86 && EFI_STUB && !INITRAMFS_FORCE
+	depends on !BOOT_CONFIG && !ACPI_TABLE_UPGRADE
+	select CRYPTO_LIB_SHA256
+	help
+	  Honor vale.initrd=SIZE:SHA256 on the kernel command line. Unpack
+	  only the verified prefix and expose the remaining metadata at
+	  /sys/firmware/initrd. Use built-in firmware for early microcode
+	  instead of scanning the external initrd before verification.
+
 config INITRAMFS_ROOT_UID
 	int "User ID to map to 0 (user root)"
 	depends on INITRAMFS_SOURCE!=""

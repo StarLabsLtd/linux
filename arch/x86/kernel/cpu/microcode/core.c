@@ -235,7 +235,8 @@ void load_ucode_ap(void)
 
 struct cpio_data __init find_microcode_in_initrd(const char *path)
 {
-#if defined(CONFIG_BLK_DEV_INITRD) && !defined(CONFIG_INITRAMFS_FORCE)
+#if defined(CONFIG_BLK_DEV_INITRD) && !defined(CONFIG_INITRAMFS_FORCE) && \
+	!defined(CONFIG_VALE_INITRD_BOUNDARY)
 	unsigned long start = 0;
 	size_t size;
 

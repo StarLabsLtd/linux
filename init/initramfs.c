@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
+#ifdef CONFIG_VALE_INITRD_BOUNDARY
+#include <crypto/sha2.h>
+#endif
 #include <linux/async.h>
 #include <linux/delay.h>
 #include <linux/dirent.h>
@@ -8,6 +11,7 @@
 #include <linux/fs.h>
 #include <linux/hex.h>
 #include <linux/init.h>
+#include <linux/initrd.h>
 #include <linux/init_syscalls.h>
 #include <linux/kstrtox.h>
 #include <linux/memblock.h>
@@ -581,6 +585,61 @@ char * __init unpack_to_rootfs(char *buf, unsigned long len)
 
 static int __initdata do_retain_initrd;
 
+#ifdef CONFIG_VALE_INITRD_BOUNDARY
+static bool __initdata vale_initrd_split;
+static unsigned long __initdata vale_initrd_size;
+static u8 __initdata vale_initrd_hash[SHA256_DIGEST_SIZE];
+
+static int __init vale_initrd_param(char *value)
+{
+	char *separator = strchr(value, ':');
+
+	if (vale_initrd_split || !separator)
+		panic("Invalid or duplicate vale.initrd parameter");
+	*separator = '\0';
+	if (kstrtoul(value, 10, &vale_initrd_size) || !vale_initrd_size ||
+	    strlen(separator + 1) != 2 * SHA256_DIGEST_SIZE ||
+	    hex2bin(vale_initrd_hash, separator + 1, SHA256_DIGEST_SIZE))
+		panic("Invalid vale.initrd size or digest");
+	*separator = ':';
+	vale_initrd_split = true;
+	return 1;
+}
+__setup("vale.initrd=", vale_initrd_param);
+
+static unsigned long __init verify_vale_initrd(unsigned long total,
+					      unsigned long *payload_size)
+{
+	unsigned long offset, padding;
+	const u8 *payload = (const u8 *)initrd_start;
+	u8 digest[SHA256_DIGEST_SIZE];
+
+	if (!vale_initrd_split)
+		return 0;
+
+	/* systemd-stub aligns each component to four bytes. Its generated
+	 * archives start after the signed payload and its alignment bytes. */
+	padding = -vale_initrd_size & 3;
+	if (vale_initrd_size >= total || padding >= total - vale_initrd_size)
+		panic("Missing Vale initrd payload or metadata");
+	offset = vale_initrd_size + padding;
+	if (memchr_inv(payload + vale_initrd_size, 0, padding))
+		panic("Invalid Vale initrd alignment");
+	sha256(payload, vale_initrd_size, digest);
+	if (memcmp(digest, vale_initrd_hash, sizeof(digest)))
+		panic("Vale initrd payload digest mismatch");
+
+	*payload_size = vale_initrd_size;
+	return offset;
+}
+#else
+static unsigned long __init verify_vale_initrd(unsigned long total,
+					      unsigned long *payload_size)
+{
+	return 0;
+}
+#endif
+
 static int __init retain_initrd_param(char *str)
 {
 	if (*str)
@@ -608,7 +667,6 @@ __setup("initramfs_async=", initramfs_async_setup);
 
 extern char __initramfs_start[];
 extern unsigned long __initramfs_size;
-#include <linux/initrd.h>
 #include <linux/kexec.h>
 
 static BIN_ATTR(initrd, 0440, sysfs_bin_attr_simple_read, NULL, 0);
@@ -718,6 +776,9 @@ static void __init populate_initrd_image(char *err)
 
 static void __init do_populate_rootfs(void *unused, async_cookie_t cookie)
 {
+	unsigned long total = initrd_end - initrd_start;
+	unsigned long payload_size = total;
+	unsigned long metadata = verify_vale_initrd(total, &payload_size);
 	/* Load the built in initramfs */
 	char *err = unpack_to_rootfs(__initramfs_start, __initramfs_size);
 	if (err)
@@ -731,8 +792,10 @@ static void __init do_populate_rootfs(void *unused, async_cookie_t cookie)
 	else
 		printk(KERN_INFO "Unpacking initramfs...\n");
 
-	err = unpack_to_rootfs((char *)initrd_start, initrd_end - initrd_start);
+	err = unpack_to_rootfs((char *)initrd_start, payload_size);
 	if (err) {
+		if (metadata)
+			panic("Vale initrd unpacking failed: %s", err);
 #ifdef CONFIG_BLK_DEV_RAM
 		populate_initrd_image(err);
 #else
@@ -747,7 +810,12 @@ done:
 	 * If the initrd region is overlapped with crashkernel reserved region,
 	 * free only memory that is not part of crashkernel region.
 	 */
-	if (!do_retain_initrd && initrd_start && !kexec_free_initrd()) {
+	if (metadata) {
+		bin_attr_initrd.size = total - metadata;
+		bin_attr_initrd.private = (void *)(initrd_start + metadata);
+		if (sysfs_create_bin_file(firmware_kobj, &bin_attr_initrd))
+			panic("Failed to expose Vale initrd metadata");
+	} else if (!do_retain_initrd && initrd_start && !kexec_free_initrd()) {
 		free_initrd_mem(initrd_start, initrd_end);
 	} else if (do_retain_initrd && initrd_start) {
 		bin_attr_initrd.size = initrd_end - initrd_start;
