@@ -6,6 +6,7 @@
  * runtime EFI variable-backed options through the firmware-attributes class.
  */
 
+#include <linux/acpi.h>
 #include <linux/array_size.h>
 #include <linux/bitops.h>
 #include <linux/cleanup.h>
@@ -21,11 +22,13 @@
 #include <linux/kdev_t.h>
 #include <linux/kobject.h>
 #include <linux/kstrtox.h>
+#include <linux/limits.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/sysfs.h>
 #include <linux/types.h>
 
@@ -45,6 +48,7 @@ enum cfr_tags {
 	CFR_TAG_VARCHAR_OPT_NAME	= 7,
 	CFR_TAG_VARCHAR_UI_NAME		= 8,
 	CFR_TAG_VARCHAR_UI_HELPTEXT	= 9,
+	CFR_TAG_VARCHAR_RUNTIME_METHOD	= 13,
 };
 
 enum cfr_option_flags {
@@ -138,17 +142,19 @@ struct coreboot_cfr_setting {
 	u32 min;
 	u32 max;
 	u32 step;
+	char *runtime_method;
 	bool read_only;
+	bool pending_reboot;
 };
 
 struct coreboot_cfr_drvdata {
 	struct device *class_dev;
 	struct kset *attrs_kset;
 	struct list_head settings;
-	/* Serializes EFI writes and pending_reboot access. */
+	/* Serializes setting access and pending state. */
 	struct mutex lock;
+	unsigned int pending_settings;
 	bool efi_writes_supported;
-	bool pending_reboot;
 };
 
 struct coreboot_cfr_iterator {
@@ -355,13 +361,38 @@ static int coreboot_cfr_write_efi_value(efi_char16_t *efi_name, u32 value,
 	return 0;
 }
 
+/* Zero reports success according to the firmware method's contract. */
+static int coreboot_cfr_apply_runtime(struct coreboot_cfr_setting *setting,
+				      u32 value)
+{
+#ifdef CONFIG_ACPI
+	union acpi_object param = {
+		.integer = { ACPI_TYPE_INTEGER, value },
+	};
+	struct acpi_object_list args = { 1, &param };
+	unsigned long long result;
+	acpi_status status;
+
+	status = acpi_evaluate_integer(NULL, setting->runtime_method, &args,
+				       &result);
+	if (ACPI_FAILURE(status) || result)
+		return -EIO;
+	return 0;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
 static int coreboot_cfr_write_value(struct coreboot_cfr_setting *setting,
 				    u32 value)
 {
+	struct coreboot_cfr_drvdata *data = setting->drvdata;
 	efi_char16_t *efi_name;
+	unsigned int sleep_flags;
+	bool applied = false;
+	bool notify = false;
 	u32 attrs;
 	u32 old;
-	bool notify;
 	int ret;
 
 	if (setting->read_only)
@@ -371,42 +402,38 @@ static int coreboot_cfr_write_value(struct coreboot_cfr_setting *setting,
 	if (IS_ERR(efi_name))
 		return PTR_ERR(efi_name);
 
-	mutex_lock(&setting->drvdata->lock);
+	sleep_flags = lock_system_sleep();
+	mutex_lock(&data->lock);
 
 	ret = efivar_lock();
 	if (ret)
 		goto out_unlock_mutex;
 
 	ret = coreboot_cfr_read_efi_value(efi_name, &old, &attrs);
-	if (ret)
-		goto out_unlock_efi;
-
-	if ((attrs & COREBOOT_CFR_EFI_ATTRS) != COREBOOT_CFR_EFI_ATTRS) {
+	if (!ret && (attrs & COREBOOT_CFR_EFI_ATTRS) != COREBOOT_CFR_EFI_ATTRS)
 		ret = -EOPNOTSUPP;
-		goto out_unlock_efi;
+	if (!ret && (old != value || setting->runtime_method))
+		ret = coreboot_cfr_write_efi_value(efi_name, value, attrs);
+	efivar_unlock();
+	if (ret || (old == value && !setting->runtime_method))
+		goto out_unlock_mutex;
+
+	/* The stored value is used from the next boot if it cannot apply now. */
+	if (setting->runtime_method)
+		applied = !coreboot_cfr_apply_runtime(setting, value);
+	if (applied && setting->pending_reboot) {
+		data->pending_settings--;
+	} else if (!applied && !setting->pending_reboot) {
+		notify = !data->pending_settings;
+		data->pending_settings++;
 	}
+	setting->pending_reboot = !applied;
 
-	if (old == value)
-		goto out_unlock_efi;
-
-	ret = coreboot_cfr_write_efi_value(efi_name, value, attrs);
-	if (ret)
-		goto out_unlock_efi;
-
-	notify = !setting->drvdata->pending_reboot;
-	setting->drvdata->pending_reboot = true;
-
-	efivar_unlock();
-	if (notify)
-		kobject_uevent(&setting->drvdata->class_dev->kobj, KOBJ_CHANGE);
-	mutex_unlock(&setting->drvdata->lock);
-	kfree(efi_name);
-	return ret;
-
-out_unlock_efi:
-	efivar_unlock();
 out_unlock_mutex:
-	mutex_unlock(&setting->drvdata->lock);
+	mutex_unlock(&data->lock);
+	unlock_system_sleep(sleep_flags);
+	if (notify)
+		kobject_uevent(&data->class_dev->kobj, KOBJ_CHANGE);
 	kfree(efi_name);
 	return ret;
 }
@@ -555,7 +582,9 @@ static ssize_t current_value_show(struct kobject *kobj,
 	u32 value;
 	int ret;
 
+	mutex_lock(&setting->drvdata->lock);
 	ret = coreboot_cfr_read_value(setting, &value, NULL);
+	mutex_unlock(&setting->drvdata->lock);
 	if (ret)
 		return ret;
 
@@ -658,6 +687,7 @@ static void coreboot_cfr_free_setting(struct coreboot_cfr_setting *setting)
 	kfree(setting->display_group);
 	kfree(setting->help_text);
 	kfree(setting->display_name);
+	kfree(setting->runtime_method);
 	kfree(setting->name);
 	kfree(setting);
 }
@@ -682,7 +712,7 @@ static ssize_t pending_reboot_show(struct kobject *kobj,
 	data = dev_get_drvdata(dev);
 
 	mutex_lock(&data->lock);
-	pending_reboot = data->pending_reboot;
+	pending_reboot = data->pending_settings != 0;
 	mutex_unlock(&data->lock);
 
 	return sysfs_emit(buf, "%d\n", pending_reboot);
@@ -867,6 +897,7 @@ static int coreboot_cfr_add_numeric_option(struct coreboot_cfr_drvdata *data,
 	const struct lb_cfr_varbinary *name;
 	const struct lb_cfr_varbinary *display_name;
 	const struct lb_cfr_varbinary *help_text;
+	const struct lb_cfr_varbinary *runtime_method;
 	const void *child_base = option + 1;
 	struct coreboot_cfr_setting *setting;
 	struct coreboot_cfr_setting *existing;
@@ -903,6 +934,25 @@ static int coreboot_cfr_add_numeric_option(struct coreboot_cfr_drvdata *data,
 	setting->read_only =
 		(option->flags & COREBOOT_CFR_OPT_READ_ONLY_FLAGS) ||
 		!data->efi_writes_supported || parent_read_only;
+
+	runtime_method = coreboot_cfr_child_string(child_base, child_len,
+						   CFR_TAG_VARCHAR_RUNTIME_METHOD);
+	if (IS_ERR(runtime_method)) {
+		ret = PTR_ERR(runtime_method);
+		goto err_put_setting;
+	}
+	if (runtime_method) {
+		setting->runtime_method = coreboot_cfr_string_dup(runtime_method);
+		if (!setting->runtime_method) {
+			ret = -ENOMEM;
+			goto err_put_setting;
+		}
+		/* Older firmware used this tag for a fixed SMI or ACPI record. */
+		if (setting->runtime_method[0] != '\\') {
+			kfree(setting->runtime_method);
+			setting->runtime_method = NULL;
+		}
+	}
 
 	name = coreboot_cfr_child_string(child_base, child_len,
 					 CFR_TAG_VARCHAR_OPT_NAME);
