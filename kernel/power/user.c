@@ -375,6 +375,7 @@ static long snapshot_ioctl(struct file *filp, unsigned int cmd,
 			error = -EPERM;
 			break;
 		}
+		in_suspend = 0;
 		pm_restore_gfp_mask();
 		error = hibernation_snapshot(data->platform_support);
 		/* Restore also brings back the pre-export GCM key and nonce. */
