@@ -143,24 +143,27 @@ SNAPSHOT_ENABLE_ENCRYPTION
 	unwrapped inside the kernel.
 
 	The first successful seed write establishes the wrapping key for that
-	boot. The kernel does not authenticate the writer or the TPM policy used
-	to unseal the seed. An older image encrypted with the same seed is still
-	valid if its authentication succeeds; this interface does not enforce
-	image freshness or prevent rollback.
+	boot. The kernel accepts the seed only from the initramfs, while PID 1
+	is still the program the kernel started from it and has the initial
+	rootfs as its root, and the writer shares that root. It refuses every
+	later write. It does not check the TPM policy used to unseal the seed.
+	An older image encrypted with the same seed is still valid if its
+	authentication succeeds; this interface does not enforce image
+	freshness or prevent rollback.
 
 	The first seed writer must run in a dedicated POSIX process session;
 	the default bootstrap session is refused. The kernel binds encrypted
 	key loading and atomic restore to that session's identity. Fork/exec
-	descendants may restore, but rewriting the same seed does not transfer
+	descendants may restore; the seed cannot be written again to move
 	permission to another session. Image capture is not restricted to it.
 	The initrd restore service must finish before the switch to the real
 	root or any login, and must not leave a runtime restore proxy.
 	Holding the original session identity prevents later numeric SID
 	reuse from regaining permission.
 
-	Trusted early userspace must provision the seed before untrusted
-	privileged code can run. The deployment must also check freshness on
-	every authorized restore, including restores requested later by
+	The initramfs must provision the seed before it runs anything
+	untrusted. The deployment must also check freshness on every
+	authorized restore, including restores requested later by
 	privileged callers. Selecting a fresh image only during initial boot is
 	not sufficient. This interface provides no monotonic counter or other
 	freshness mechanism, so rollback protection remains a deployment

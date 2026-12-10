@@ -481,13 +481,16 @@ Description:
 		64 hexadecimal characters plus an optional newline, before
 		enabling encrypted userspace hibernation snapshots.
 
-		The first successful write locks the seed until the next boot.
-		Writing the same seed again succeeds. Writing a different seed
-		fails with EPERM.
-
-		The kernel does not authenticate the first writer. Trusted early
-		userspace must provision this file before untrusted privileged
-		code can run.
+		The seed is accepted only from the initramfs: PID 1 must still
+		be the program the kernel started from the initramfs and have
+		the initial rootfs as its root, and the writer must share that
+		root. The first successful write locks the seed until the next
+		boot, and any later write fails with EPERM. Once PID 1 has
+		executed another program, such as the real init after the
+		switch to the real root or a re-execution of itself, every
+		write fails with EPERM, so a boot whose initramfs wrote no
+		seed cannot use encrypted hibernation. The initramfs must write
+		the seed before it runs anything untrusted.
 
 		The first write must come from a dedicated process session; a
 		write from the bootstrap session fails with EPERM. Loading an

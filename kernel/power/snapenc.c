@@ -5,12 +5,16 @@
 #include <crypto/aead.h>
 #include <crypto/gcm.h>
 #include <crypto/sha2.h>
-#include <crypto/utils.h>
+#include <linux/fs_struct.h>
 #include <linux/hex.h>
+#include <linux/init.h>
 #include <linux/mutex.h>
 #include <linux/random.h>
+#include <linux/path.h>
 #include <linux/pid.h>
+#include <linux/pid_namespace.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/task.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/string.h>
@@ -40,6 +44,38 @@ static u8 snapshot_seed[SNAPSHOT_SEED_SIZE] __nonstring;
 static bool snapshot_seed_valid;
 static struct pid *snapshot_restore_session;
 
+/*
+ * Accept the seed only from the initramfs. PID 1 must still be the program
+ * the kernel started from it: the exec count rises on every exec and never
+ * falls, so once PID 1 has executed the real init, moving its root back
+ * onto a rootfs-type mount cannot reopen the window. PID 1 must also still
+ * have the initial rootfs as its root, and the writer must share that root.
+ */
+static bool snapshot_seed_writer_in_initramfs(void)
+{
+	struct task_struct *init = init_pid_ns.child_reaper;
+	struct path init_root, root;
+	bool ret;
+
+	if (READ_ONCE(init->self_exec_id) != 1)
+		return false;
+
+	task_lock(init);
+	if (!init->fs) {
+		task_unlock(init);
+		return false;
+	}
+	get_fs_root(init->fs, &init_root);
+	task_unlock(init);
+
+	get_fs_root(current->fs, &root);
+	ret = init_root.mnt->mnt_sb->s_type == &rootfs_fs_type &&
+	      path_equal(&root, &init_root);
+	path_put(&root);
+	path_put(&init_root);
+	return ret;
+}
+
 int snapshot_store_encryption_seed(const char *buf, size_t count)
 {
 	u8 seed[SNAPSHOT_SEED_SIZE] __nonstring;
@@ -55,9 +91,14 @@ int snapshot_store_encryption_seed(const char *buf, size_t count)
 	if (ret)
 		goto out_wipe;
 
+	if (!snapshot_seed_writer_in_initramfs()) {
+		ret = -EPERM;
+		goto out_wipe;
+	}
+
 	mutex_lock(&snapshot_seed_mutex);
 	if (snapshot_seed_valid) {
-		ret = crypto_memneq(snapshot_seed, seed, sizeof(seed)) ? -EPERM : 0;
+		ret = -EPERM;
 		goto out;
 	}
 
