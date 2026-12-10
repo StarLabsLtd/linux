@@ -2325,6 +2325,12 @@ static int check_header(struct swsusp_info *info)
 {
 	const char *reason;
 
+	if (!info->image_pages || info->pages <= info->image_pages ||
+	    info->pages - info->image_pages <= 1 ||
+	    info->pages > ULONG_MAX >> PAGE_SHIFT ||
+	    info->size != (info->pages << PAGE_SHIFT))
+		return -EINVAL;
+
 	reason = check_image_kernel(info);
 	if (!reason && info->num_physpages != get_num_physpages())
 		reason = "memory size";
