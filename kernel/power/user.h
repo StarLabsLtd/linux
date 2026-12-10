@@ -9,7 +9,7 @@
 #include <crypto/aead.h>
 #include <crypto/aes.h>
 
-#define SNAPSHOT_ENCRYPTION_KEY_SIZE AES_KEYSIZE_128
+#define SNAPSHOT_ENCRYPTION_KEY_SIZE AES_KEYSIZE_256
 #define SNAPSHOT_AUTH_TAG_SIZE 16
 
 /* Define the number of pages in a single AEAD encryption chunk. */

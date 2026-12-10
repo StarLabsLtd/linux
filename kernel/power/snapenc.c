@@ -18,7 +18,7 @@
 #include "user.h"
 
 #define SNAPSHOT_SEED_SIZE SHA256_DIGEST_SIZE
-#define SNAPSHOT_KEY_BLOB_VERSION 1
+#define SNAPSHOT_KEY_BLOB_VERSION 2
 
 static const u8 snapshot_key_blob_magic[8] = {
 	'S', 'W', 'S', 'U', 'S', 'P', 'K', '1',
@@ -82,7 +82,7 @@ static bool snapshot_copy_encryption_seed(u8 seed[SNAPSHOT_SEED_SIZE])
 
 static int snapshot_derive_wrapping_key(u8 key[SNAPSHOT_ENCRYPTION_KEY_SIZE])
 {
-	static const char label[] = "Linux hibernate snapshot key wrap v1";
+	static const char label[] = "Linux hibernate snapshot key wrap v2";
 	u8 digest[SHA256_DIGEST_SIZE];
 	u8 seed[SNAPSHOT_SEED_SIZE] __nonstring;
 	struct sha256_ctx sha256_ctx;
