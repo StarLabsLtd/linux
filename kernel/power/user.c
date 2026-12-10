@@ -458,6 +458,9 @@ static long snapshot_ioctl(struct file *filp, unsigned int cmd,
 		 */
 		error = suspend_devices_and_enter(PM_SUSPEND_MEM);
 		data->ready = false;
+		/* Header cleanup may sync filesystem workers. Keep users frozen. */
+		if (!error && snapshot_encryption_enabled(data))
+			thaw_kernel_threads();
 		break;
 
 	case SNAPSHOT_PLATFORM_SUPPORT:
