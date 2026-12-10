@@ -6,6 +6,7 @@
  * runtime EFI variable-backed options through the firmware-attributes class.
  */
 
+#include <linux/acpi.h>
 #include <linux/array_size.h>
 #include <linux/bitops.h>
 #include <linux/cleanup.h>
@@ -18,11 +19,9 @@
 #include <linux/efi.h>
 #include <linux/err.h>
 #include <linux/firmware_attributes.h>
-#include <linux/io.h>
 #include <linux/kdev_t.h>
 #include <linux/kobject.h>
 #include <linux/kstrtox.h>
-#include <linux/limits.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -47,7 +46,7 @@ enum cfr_tags {
 	CFR_TAG_VARCHAR_OPT_NAME	= 7,
 	CFR_TAG_VARCHAR_UI_NAME		= 8,
 	CFR_TAG_VARCHAR_UI_HELPTEXT	= 9,
-	CFR_TAG_RUNTIME_APPLY		= 13,
+	CFR_TAG_VARCHAR_RUNTIME_METHOD	= 13,
 };
 
 enum cfr_option_flags {
@@ -56,11 +55,6 @@ enum cfr_option_flags {
 	CFR_OPTFLAG_SUPPRESS	= BIT(2),
 	CFR_OPTFLAG_VOLATILE	= BIT(3),
 	CFR_OPTFLAG_RUNTIME	= BIT(4),
-};
-
-enum cfr_runtime_apply_method {
-	CFR_RUNTIME_APPLY_NONE		= 0,
-	CFR_RUNTIME_APPLY_APM_CNT	= 1,
 };
 
 struct lb_cfr {
@@ -80,13 +74,6 @@ struct lb_cfr_enum_value {
 	u32 tag;
 	u32 size;
 	u32 value;
-} __packed;
-
-struct lb_cfr_runtime_apply {
-	u32 tag;
-	u32 size;
-	u32 method;
-	u32 id;
 } __packed;
 
 struct lb_cfr_numeric_option {
@@ -120,10 +107,8 @@ struct lb_cfr_option_form {
 	(EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | \
 	 EFI_VARIABLE_RUNTIME_ACCESS)
 
-#define COREBOOT_CFR_APM_CNT_PORT	0xb2
-#define COREBOOT_CFR_APM_STS_PORT	0xb3
-#define COREBOOT_CFR_APM_APPLY_CMD	0xe3
 #define COREBOOT_CFR_MAX_FORM_DEPTH	16
+#define COREBOOT_CFR_ACPI_NAMESEG_LEN	4
 
 static efi_guid_t coreboot_cfr_guid = EFI_GUID(0xceae4c1d, 0x335b, 0x4685,
 					       0xa4, 0xa0, 0xfc, 0x4a,
@@ -155,8 +140,9 @@ struct coreboot_cfr_setting {
 	u32 min;
 	u32 max;
 	u32 step;
-	u32 runtime_apply_method;
-	u32 runtime_apply_id;
+	char *runtime_method;
+	char *runtime_ref;
+	u32 runtime_selector;
 	bool read_only;
 };
 
@@ -285,27 +271,113 @@ coreboot_cfr_child_string(const void *base, size_t len, u32 tag)
 	return str;
 }
 
-static const struct lb_cfr_runtime_apply *
-coreboot_cfr_child_runtime_apply(const void *base, size_t len)
+/* An absolute ACPI namestring such as \_SB.PCI0.LPCB.EC.PWRP. */
+static bool coreboot_cfr_acpi_path_is_valid(const char *path)
 {
-	const struct lb_cfr_runtime_apply *runtime_apply;
-	const struct coreboot_table_entry *entry;
+	unsigned int len = 0;
 
-	entry = coreboot_cfr_child_entry(base, len, CFR_TAG_RUNTIME_APPLY);
-	if (IS_ERR(entry))
-		return ERR_CAST(entry);
-	if (!entry)
-		return NULL;
+	if (*path++ != '\\')
+		return false;
 
-	if (entry->size < sizeof(*runtime_apply))
-		return ERR_PTR(-EINVAL);
+	for (;; path++) {
+		if (*path == '.' || !*path) {
+			if (!len)
+				return false;
+			if (!*path)
+				return true;
+			len = 0;
+			continue;
+		}
 
-	runtime_apply = (const struct lb_cfr_runtime_apply *)entry;
-	if (runtime_apply->method == CFR_RUNTIME_APPLY_APM_CNT &&
-	    runtime_apply->id > U8_MAX)
-		return ERR_PTR(-EINVAL);
+		if (len == COREBOOT_CFR_ACPI_NAMESEG_LEN ||
+		    !((*path >= 'A' && *path <= 'Z') || *path == '_' ||
+		      (len && isdigit(*path))))
+			return false;
+		len++;
+	}
+}
 
-	return runtime_apply;
+/* An unsigned 32-bit decimal or 0x-prefixed hexadecimal literal. */
+static int coreboot_cfr_parse_selector(const char *arg, u32 *selector)
+{
+	const char *digits = arg;
+	unsigned int base = 10;
+
+	if (arg[0] == '0' && (arg[1] == 'x' || arg[1] == 'X')) {
+		digits += 2;
+		base = 16;
+	}
+
+	if (!*digits)
+		return -EINVAL;
+	for (; *digits; digits++) {
+		if (base == 16 ? !isxdigit(*digits) : !isdigit(*digits))
+			return -EINVAL;
+	}
+
+	return kstrtou32(arg, base, selector);
+}
+
+/*
+ * Parse a CFR runtime method call. Two forms are defined, where x is the
+ * new value:
+ *
+ *   \_SB.PCI0.I2C0.TPWR(0, x)
+ *   \_SB.PCI0.LPCB.EC.ECWR(x, RefOf(\_SB.PCI0.LPCB.EC.PWRP))
+ */
+static int
+coreboot_cfr_parse_runtime_method(struct coreboot_cfr_setting *setting,
+				  const struct lb_cfr_varbinary *str)
+{
+	char *arg0, *arg1, *open, *close;
+	size_t len;
+
+	char *buf __free(kfree) = coreboot_cfr_string_dup(str);
+	if (!buf)
+		return -ENOMEM;
+
+	open = strchr(buf, '(');
+	len = strlen(buf);
+	if (!open || buf[len - 1] != ')')
+		return -EINVAL;
+	*open = '\0';
+	buf[len - 1] = '\0';
+
+	arg0 = open + 1;
+	arg1 = strchr(arg0, ',');
+	if (!arg1)
+		return -EINVAL;
+	*arg1++ = '\0';
+	arg0 = strim(arg0);
+	arg1 = strim(arg1);
+
+	if (!coreboot_cfr_acpi_path_is_valid(buf))
+		return -EINVAL;
+
+	if (!strcmp(arg1, "x")) {
+		if (coreboot_cfr_parse_selector(arg0, &setting->runtime_selector))
+			return -EINVAL;
+	} else if (!strcmp(arg0, "x") && str_has_prefix(arg1, "RefOf(")) {
+		arg1 += strlen("RefOf(");
+		close = arg1 + strlen(arg1) - 1;
+		if (*close != ')')
+			return -EINVAL;
+		*close = '\0';
+		if (!coreboot_cfr_acpi_path_is_valid(arg1))
+			return -EINVAL;
+
+		setting->runtime_ref = kstrdup(arg1, GFP_KERNEL);
+		if (!setting->runtime_ref)
+			return -ENOMEM;
+	} else {
+		return -EINVAL;
+	}
+
+	setting->runtime_method = kstrdup(buf, GFP_KERNEL);
+	if (!setting->runtime_method)
+		return -ENOMEM;
+
+	return 0;
 }
 
 static efi_char16_t *coreboot_cfr_efi_name(const char *name)
@@ -396,21 +468,69 @@ static int coreboot_cfr_write_efi_value(efi_char16_t *efi_name, u32 value,
 	return 0;
 }
 
-static int coreboot_cfr_apply_runtime(struct coreboot_cfr_setting *setting)
+#ifdef CONFIG_ACPI
+static int coreboot_cfr_apply_runtime(struct coreboot_cfr_setting *setting,
+				      u32 value)
 {
-	u8 status;
+	union acpi_object params[2];
+	struct acpi_object_list args = {
+		.count = ARRAY_SIZE(params),
+		.pointer = params,
+	};
+	unsigned long long result;
+	acpi_handle method, ref;
+	acpi_object_type type;
+	acpi_status status;
 
-	if (setting->runtime_apply_method != CFR_RUNTIME_APPLY_APM_CNT)
+	if (!setting->runtime_method)
 		return -EOPNOTSUPP;
 
-	outb((u8)setting->runtime_apply_id, COREBOOT_CFR_APM_STS_PORT);
-	outb(COREBOOT_CFR_APM_APPLY_CMD, COREBOOT_CFR_APM_CNT_PORT);
-	status = inb(COREBOOT_CFR_APM_STS_PORT);
-	if (status)
+	status = acpi_get_handle(NULL, setting->runtime_method, &method);
+	if (ACPI_FAILURE(status))
+		return -ENODEV;
+
+	status = acpi_get_type(method, &type);
+	if (ACPI_FAILURE(status) || type != ACPI_TYPE_METHOD)
+		return -ENODEV;
+
+	if (!setting->runtime_ref) {
+		/* The method returns zero on success. */
+		params[0].type = ACPI_TYPE_INTEGER;
+		params[0].integer.value = setting->runtime_selector;
+		params[1].type = ACPI_TYPE_INTEGER;
+		params[1].integer.value = value;
+
+		status = acpi_evaluate_integer(method, NULL, &args, &result);
+		if (ACPI_FAILURE(status) || result)
+			return -EIO;
+
+		return 0;
+	}
+
+	status = acpi_get_handle(NULL, setting->runtime_ref, &ref);
+	if (ACPI_FAILURE(status))
+		return -ENODEV;
+
+	/* The method returns no status, so only evaluation can fail. */
+	params[0].type = ACPI_TYPE_INTEGER;
+	params[0].integer.value = value;
+	params[1].type = ACPI_TYPE_LOCAL_REFERENCE;
+	params[1].reference.actual_type = ACPI_TYPE_ANY;
+	params[1].reference.handle = ref;
+
+	status = acpi_evaluate_object(method, NULL, &args, NULL);
+	if (ACPI_FAILURE(status))
 		return -EIO;
 
 	return 0;
 }
+#else
+static int coreboot_cfr_apply_runtime(struct coreboot_cfr_setting *setting,
+				      u32 value)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 static int coreboot_cfr_write_value(struct coreboot_cfr_setting *setting,
 				    u32 value)
@@ -418,7 +538,6 @@ static int coreboot_cfr_write_value(struct coreboot_cfr_setting *setting,
 	efi_char16_t *efi_name;
 	u32 attrs;
 	u32 old;
-	int restore_ret;
 	int ret;
 
 	if (setting->read_only)
@@ -450,22 +569,23 @@ static int coreboot_cfr_write_value(struct coreboot_cfr_setting *setting,
 	if (ret)
 		goto out_unlock_efi;
 
-	ret = coreboot_cfr_apply_runtime(setting);
-	if (ret == -EOPNOTSUPP) {
-		/* EFI changed; firmware will consume it after reboot. */
-		setting->drvdata->pending_reboot = true;
-		ret = 0;
-	} else if (ret) {
-		restore_ret = coreboot_cfr_write_efi_value(efi_name, old, attrs);
-		if (restore_ret) {
+	efivar_unlock();
+
+	/* EFI changed; firmware will consume it after reboot if not applied. */
+	ret = coreboot_cfr_apply_runtime(setting, value);
+	if (ret) {
+		if (ret != -EOPNOTSUPP)
+			dev_warn(setting->drvdata->class_dev,
+				 "%s: runtime method failed: %d\n",
+				 setting->name, ret);
+		if (!setting->drvdata->pending_reboot) {
 			setting->drvdata->pending_reboot = true;
-			ret = restore_ret;
-		} else {
-			goto out_unlock_efi;
+			sysfs_notify(&setting->drvdata->attrs_kset->kobj, NULL,
+				     "pending_reboot");
 		}
+		ret = 0;
 	}
 
-	efivar_unlock();
 	kobject_uevent(&setting->drvdata->class_dev->kobj, KOBJ_CHANGE);
 	mutex_unlock(&setting->drvdata->lock);
 	kfree(efi_name);
@@ -741,6 +861,8 @@ static void coreboot_cfr_free_setting(struct coreboot_cfr_setting *setting)
 	kfree(setting->display_group);
 	kfree(setting->help_text);
 	kfree(setting->display_name);
+	kfree(setting->runtime_ref);
+	kfree(setting->runtime_method);
 	kfree(setting->name);
 	kfree(setting);
 }
@@ -941,7 +1063,7 @@ static int coreboot_cfr_add_numeric_option(struct coreboot_cfr_drvdata *data,
 	const struct lb_cfr_varbinary *name;
 	const struct lb_cfr_varbinary *display_name;
 	const struct lb_cfr_varbinary *help_text;
-	const struct lb_cfr_runtime_apply *runtime_apply;
+	const struct lb_cfr_varbinary *runtime_method;
 	const void *child_base = option + 1;
 	struct coreboot_cfr_setting *setting;
 	size_t child_len = option->size - sizeof(*option);
@@ -978,17 +1100,6 @@ static int coreboot_cfr_add_numeric_option(struct coreboot_cfr_drvdata *data,
 		(option->flags & COREBOOT_CFR_OPT_READ_ONLY_FLAGS) ||
 		!data->efi_writes_supported || parent_read_only;
 
-	runtime_apply = coreboot_cfr_child_runtime_apply(child_base, child_len);
-	if (IS_ERR(runtime_apply)) {
-		ret = PTR_ERR(runtime_apply);
-		goto err_put_setting;
-	}
-
-	if (runtime_apply && runtime_apply->method == CFR_RUNTIME_APPLY_APM_CNT) {
-		setting->runtime_apply_method = runtime_apply->method;
-		setting->runtime_apply_id = runtime_apply->id;
-	}
-
 	name = coreboot_cfr_child_string(child_base, child_len,
 					 CFR_TAG_VARCHAR_OPT_NAME);
 	if (IS_ERR(name)) {
@@ -1008,6 +1119,13 @@ static int coreboot_cfr_add_numeric_option(struct coreboot_cfr_drvdata *data,
 
 	if (!coreboot_cfr_string_is_valid_name(setting->name)) {
 		ret = -EINVAL;
+		goto err_put_setting;
+	}
+
+	runtime_method = coreboot_cfr_child_string(child_base, child_len,
+						   CFR_TAG_VARCHAR_RUNTIME_METHOD);
+	if (IS_ERR(runtime_method)) {
+		ret = PTR_ERR(runtime_method);
 		goto err_put_setting;
 	}
 
@@ -1088,6 +1206,17 @@ static int coreboot_cfr_add_numeric_option(struct coreboot_cfr_drvdata *data,
 		    ret == -ENAMETOOLONG)
 			ret = 0;
 		goto err_put_setting;
+	}
+
+	if (runtime_method) {
+		ret = coreboot_cfr_parse_runtime_method(setting, runtime_method);
+		if (ret == -ENOMEM)
+			goto err_put_setting;
+		/* Keep the setting; it then applies after reboot. */
+		if (ret)
+			dev_warn(data->class_dev,
+				 "%s: ignoring invalid runtime method\n",
+				 setting->name);
 	}
 
 	/* The kobject release callback owns setting after this call. */
